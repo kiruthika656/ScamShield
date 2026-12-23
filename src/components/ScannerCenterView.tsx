@@ -251,7 +251,10 @@ export function ScannerCenterView({
         inputPreview: trimmed.slice(0, 220),
         riskLevel: normalizeRiskLevel(data.riskLevel, score),
         riskScore: score,
-        confidence: typeof data.confidence === 'number' ? data.confidence : 78,
+        confidence:
+          typeof data.confidence === 'number' && Number.isFinite(data.confidence)
+            ? Math.max(0, Math.min(100, Math.round(data.confidence)))
+            : undefined,
         category: data.category || 'URL / phishing assessment',
         summary: data.summary || '',
         brandImpersonation: data.brandImpersonation || '',
@@ -902,8 +905,8 @@ export function ScannerCenterView({
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
             <div><span className="text-slate-400">HTTPS:</span> <span className="text-white">{quickReport.hasHttps ? 'Yes' : 'No'}</span></div>
-            <div><span className="text-slate-400">Subdomains:</span> <span className="font-mono tabular-nums text-white">{quickReport.subdomainCount}</span></div>
-            <div><span className="text-slate-400">Lookalike:</span> <span className="text-white">{quickReport.lookalikeBrand || 'None'}</span></div>
+            <div><span className="text-slate-400">Subdomains:</span> <span className="font-mono tabular-nums text-white">{quickReport.isIpLiteral ? 'Not applicable' : quickReport.subdomainCount}</span></div>
+            <div><span className="text-slate-400">Lookalike:</span> <span className="text-white">{quickReport.lookalikeBrand || 'None detected'}</span></div>
             <div><span className="text-slate-400">Flags:</span> <span className="font-mono tabular-nums text-white">{quickReport.heuristicFlags.length}</span></div>
           </div>
         </div>

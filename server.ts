@@ -30,12 +30,12 @@ const isProd = process.env.NODE_ENV === 'production';
 // Low-latency model for fast classification and plain-language scam analysis
 const FAST_MODEL = 'gemini-3.5-flash-lite';
 
-// Shared server-side Gemini client with bounded timeout so requests never hang
+// Shared server-side Gemini client with bounded 60s timeout so requests never hang indefinitely
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
   httpOptions: {
     headers: { 'User-Agent': 'aistudio-build' },
-    timeout: 20_000,
+    timeout: 60_000,
   },
 });
 
@@ -213,8 +213,8 @@ function inspectUrlStatically(rawInput: string): StaticUrlReport {
   const hostname = parsed.hostname.toLowerCase();
   const labels = hostname.split('.').filter(Boolean);
   const tld = labels.length >= 2 ? labels[labels.length - 1] : '';
-  const subdomainCount = Math.max(0, labels.length - 2);
   const isIpLiteral = /^(\d{1,3}\.){3}\d{1,3}$/.test(hostname) || hostname.includes(':');
+  const subdomainCount = isIpLiteral ? 0 : Math.max(0, labels.length - 2);
   const isPrivateAddress = isPrivateOrBlockedHost(hostname);
   const isPunycode = hostname.includes('xn--');
   const isShortener = URL_SHORTENERS.has(hostname.replace(/^www\./, ''));
@@ -314,7 +314,7 @@ function inspectUrlStatically(rawInput: string): StaticUrlReport {
       severity: 'medium',
     });
   }
-  if (subdomainCount >= 3) {
+  if (!isIpLiteral && subdomainCount >= 3) {
     heuristicFlags.push({
       label: 'Excessive subdomains',
       detail: `This address chains ${subdomainCount} subdomains, a tactic often used to obscure the actual registered domain.`,
@@ -421,15 +421,21 @@ function parseInteractionJson<T>(raw: string | undefined): T {
 function handleGeminiError(err: unknown, res: Response): void {
   const message = err instanceof Error ? err.message : 'Unexpected server error.';
   console.error('[CyberGuard AI API Error]', message);
-  if (/API_KEY_INVALID|403|PERMISSION_DENIED/i.test(message)) {
+  if (/API_KEY_INVALID|API key not valid|401|403|PERMISSION_DENIED/i.test(message)) {
     res.status(502).json({
-      error: 'AI analysis could not authenticate with the Gemini API key. Check your key in Settings > Secrets.',
+      error: 'AI analysis could not authenticate with the server Gemini API key. Check GEMINI_API_KEY in Settings > Secrets.',
     });
     return;
   }
   if (/RESOURCE_EXHAUSTED|429/i.test(message)) {
     res.status(429).json({
-      error: 'The AI analysis service is temporarily rate-limited. Please wait a few seconds and try again.',
+      error: 'The AI analysis service is temporarily rate-limited or out of quota. Please wait and try again.',
+    });
+    return;
+  }
+  if (/NOT_FOUND|404/i.test(message)) {
+    res.status(502).json({
+      error: 'The configured AI analysis model was not found. Please check server model configuration.',
     });
     return;
   }
@@ -439,8 +445,14 @@ function handleGeminiError(err: unknown, res: Response): void {
     });
     return;
   }
+  if (err instanceof SyntaxError || /empty response/i.test(message)) {
+    res.status(502).json({
+      error: 'The AI service returned an unreadable or empty response. No result was created. Please try again.',
+    });
+    return;
+  }
   res.status(500).json({
-    error: 'Unable to complete analysis right now. Please try again.',
+    error: `Unable to complete AI analysis: ${message.slice(0, 180)}`,
   });
 }
 
@@ -1164,9 +1176,16 @@ async function createApp() {
         properties: {
           riskLevel: { type: 'string', enum: ['Low', 'Medium', 'High', 'Critical'] },
           riskScore: { type: 'integer' },
+          confidence: {
+            type: 'integer',
+            description: 'Confidence score from 0 to 100 reflecting certainty in this static URL assessment, separate from riskScore.',
+          },
           category: { type: 'string' },
           summary: { type: 'string' },
-          brandImpersonation: { type: 'string' },
+          brandImpersonation: {
+            type: 'string',
+            description: 'Only set if a clear, unambiguous brand name appears in the URL. Leave empty ("") for IP addresses with no clear brand name and never guess from partial words.',
+          },
           warningSigns: {
             type: 'array',
             items: {
@@ -1185,6 +1204,7 @@ async function createApp() {
         required: [
           'riskLevel',
           'riskScore',
+          'confidence',
           'category',
           'summary',
           'brandImpersonation',
@@ -1196,8 +1216,8 @@ async function createApp() {
 
       const interaction = await ai.interactions.create({
         model: FAST_MODEL,
-        system_instruction: `You are CyberGuard AI website risk analyst. ${UNTRUSTED_DATA_RULE} Keep JSON crisp and concise (summary 1-2 sentences, up to 4 warningSigns, 3 short recommendedActions, 1-sentence confidenceNote). Do not claim to have visited the live site or verified TLS certs. Never guarantee safety.`,
-        input: `<untrusted_url>${staticReport.normalizedUrl}</untrusted_url>\nLanguage: ${targetLang}\nFlags: ${JSON.stringify(staticReport.heuristicFlags)}\nHostname: ${staticReport.hostname}\nHTTPS: ${staticReport.hasHttps}\nLookalike: ${staticReport.lookalikeBrand || 'none'}\nSubdomains: ${staticReport.subdomainCount}`,
+        system_instruction: `You are CyberGuard AI website risk analyst. ${UNTRUSTED_DATA_RULE} Keep JSON crisp and concise (summary 1-2 sentences, up to 4 warningSigns, 3 short recommendedActions, 1-sentence confidenceNote). Report riskScore (0-100) and confidence (0-100) separately. Do not guess a brand from partial words or from an IP address with no clear brand name; leave brandImpersonation empty ("") if no brand is clearly present. Do not claim to have visited the live site or verified TLS certs. Never guarantee safety.`,
+        input: `<untrusted_url>${staticReport.normalizedUrl}</untrusted_url>\nLanguage: ${targetLang}\nFlags: ${JSON.stringify(staticReport.heuristicFlags)}\nHostname: ${staticReport.hostname}\nIP address literal: ${staticReport.isIpLiteral}\nHTTPS: ${staticReport.hasHttps}\nLookalike: ${staticReport.lookalikeBrand || 'none'}\nSubdomains: ${staticReport.isIpLiteral ? 'Not applicable' : staticReport.subdomainCount}`,
         generation_config: { thinking_level: 'minimal' },
         response_format: {
           type: 'text',
@@ -1208,9 +1228,15 @@ async function createApp() {
       });
 
       const aiResult = parseInteractionJson<Record<string, unknown>>(interaction.output_text);
+      const rawConf = aiResult.confidence;
+      const validConfidence =
+        typeof rawConf === 'number' && Number.isFinite(rawConf)
+          ? Math.max(0, Math.min(100, Math.round(rawConf)))
+          : undefined;
       const durationMs = Date.now() - startMs;
       const responsePayload = {
         ...aiResult,
+        confidence: validConfidence,
         staticReport,
         eventId,
         decisionPath: 'deep_analysis',
@@ -1559,66 +1585,277 @@ async function createApp() {
     }
   });
 
-  // 5. Module 3 – AI Deepfake Video Detection (sampled keyframes + metadata)
+  // 5. Module 3 – AI Image & Video Visual Forensics (sampled frames + metadata, no storage)
   app.post('/api/analyze/video', checkRateLimit, async (req: Request, res: Response) => {
     const startMs = Date.now();
     const eventId = makeEventId();
-    try {
-      const { frames, metadata, notes, language } = req.body ?? {};
-      const safeFrames = Array.isArray(frames)
-        ? frames
-            .filter(
-              (f): f is { timestampSec: number; mimeType: string; dataUrl: string } =>
-                Boolean(f) &&
-                typeof f.dataUrl === 'string' &&
-                typeof f.mimeType === 'string' &&
-                ALLOWED_IMAGE_MIME.has(f.mimeType.toLowerCase())
-            )
-            .slice(0, 6)
-        : [];
-      const cleanNotes = typeof notes === 'string' ? notes.trim().slice(0, 2000) : '';
-      const targetLang = typeof language === 'string' && language.trim() ? language.trim().slice(0, 40) : 'English';
+    const contentLengthHeader = req.headers['content-length'] || 'unknown';
+    let clientClosed = false;
+    // Use res.on('close') (NOT req.on('close')), because in Node.js 18+/Express req 'close'
+    // fires as soon as the POST body finishes reading, before the response is sent.
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        console.info(`[video-analysis] client disconnected before response (eventId=${eventId}, elapsedMs=${Date.now() - startMs})`);
+      }
+    });
+    console.info(`[video-analysis] request received (eventId=${eventId}, contentLengthBytes=${contentLengthHeader})`);
 
-      if (safeFrames.length === 0 && !cleanNotes) {
-        res.status(400).json({ error: 'Please upload a video file so frames can be inspected.' });
+    try {
+      const {
+        frames,
+        faceCrops,
+        faceDetectionStatus: rawFaceStatus,
+        mediaKind: rawMediaKind,
+        metadata,
+        fileName,
+        durationSec,
+        width,
+        height,
+        fileSizeBytes,
+        sha256Prefix,
+        contextNote,
+        notes,
+        language,
+      } = req.body ?? {};
+
+      const allowedFrameMimes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+      const rawFrames = Array.isArray(frames) ? frames.slice(0, 12) : [];
+      const safeFrames = rawFrames.filter(
+        (f): f is { timestampSec: number; mimeType: string; dataUrl: string } =>
+          Boolean(f) &&
+          typeof f.dataUrl === 'string' &&
+          f.dataUrl.length > 0 &&
+          typeof f.mimeType === 'string' &&
+          allowedFrameMimes.has(f.mimeType.toLowerCase())
+      );
+
+      const rawFaceCrops = Array.isArray(faceCrops) ? faceCrops.slice(0, 6) : [];
+      const safeFaceCrops = rawFaceCrops.filter(
+        (f): f is { timestampSec: number; mimeType: string; dataUrl: string } =>
+          Boolean(f) &&
+          typeof f.dataUrl === 'string' &&
+          f.dataUrl.length > 0 &&
+          typeof f.mimeType === 'string' &&
+          allowedFrameMimes.has(f.mimeType.toLowerCase())
+      );
+
+      const faceDetectionStatus: 'detected' | 'none_detected' | 'unsupported' =
+        rawFaceStatus === 'detected' || rawFaceStatus === 'none_detected' || rawFaceStatus === 'unsupported'
+          ? rawFaceStatus
+          : safeFaceCrops.length > 0
+          ? 'detected'
+          : 'unsupported';
+
+      const cleanNotes =
+        typeof notes === 'string' && notes.trim()
+          ? notes.trim().slice(0, 2000)
+          : typeof contextNote === 'string'
+          ? contextNote.trim().slice(0, 2000)
+          : '';
+      const targetLang =
+        typeof language === 'string' && language.trim() ? language.trim().slice(0, 40) : 'English';
+
+      if (safeFrames.length === 0) {
+        res.status(400).json({
+          error: 'No valid image or video frames were received. Please upload a JPG, PNG, WEBP, MP4, MOV, or WEBM file and try again.',
+        });
         return;
       }
+
+      const MAX_TOTAL_BASE64_BYTES = 8 * 1024 * 1024;
+      let totalBase64Bytes = 0;
 
       const contentBlocks: Array<
         { type: 'image'; mime_type: string; data: string } | { type: 'text'; text: string }
       > = [];
 
+      let attachedFrameCount = 0;
       for (const frame of safeFrames) {
         const stripped = frame.dataUrl.replace(/^data:[^;]+;base64,/, '');
-        if (stripped.length > 2 * 1024 * 1024) continue;
+        if (!stripped || stripped.length > 4 * 1024 * 1024) continue;
+        if (totalBase64Bytes + stripped.length > MAX_TOTAL_BASE64_BYTES) break;
         contentBlocks.push({
           type: 'image',
           mime_type: frame.mimeType.toLowerCase(),
           data: stripped,
         });
+        totalBase64Bytes += stripped.length;
+        attachedFrameCount++;
       }
 
-      const metaSummary = metadata && typeof metadata === 'object'
-        ? {
-            fileName: typeof metadata.fileName === 'string' ? metadata.fileName.slice(0, 120) : 'video',
-            durationSec: Number(metadata.durationSec) || 0,
-            width: Number(metadata.width) || 0,
-            height: Number(metadata.height) || 0,
-            fileSizeBytes: Number(metadata.fileSizeBytes) || 0,
-            sha256Prefix: typeof metadata.sha256 === 'string' ? metadata.sha256.slice(0, 16) : '',
-            frameTimestamps: safeFrames.map((f) => Number(f.timestampSec.toFixed(1))),
-          }
-        : { frameCount: safeFrames.length };
+      if (attachedFrameCount === 0) {
+        res.status(400).json({
+          error: 'The submitted frames exceeded the server inspection size limit. Try a smaller image or clip.',
+        });
+        return;
+      }
+
+      let attachedFaceCropCount = 0;
+      const attachedFaceTimestamps: number[] = [];
+      if (safeFaceCrops.length > 0) {
+        const cropBlocks: Array<{ type: 'image'; mime_type: string; data: string }> = [];
+        for (const crop of safeFaceCrops) {
+          const stripped = crop.dataUrl.replace(/^data:[^;]+;base64,/, '');
+          if (!stripped || stripped.length > 1 * 1024 * 1024) continue;
+          if (totalBase64Bytes + stripped.length > MAX_TOTAL_BASE64_BYTES) break;
+          cropBlocks.push({
+            type: 'image',
+            mime_type: crop.mimeType.toLowerCase(),
+            data: stripped,
+          });
+          totalBase64Bytes += stripped.length;
+          attachedFaceTimestamps.push(Number((Number(crop.timestampSec) || 0).toFixed(2)));
+          attachedFaceCropCount++;
+        }
+        if (cropBlocks.length > 0) {
+          contentBlocks.push({
+            type: 'text',
+            text: `The next ${cropBlocks.length} image(s) are enlarged face close-ups automatically cropped from the video frames at timestamps (seconds): ${attachedFaceTimestamps.join(', ')}. Inspect these closely for face edges, eyes, teeth, lighting, and subtle warping.`,
+          });
+          contentBlocks.push(...cropBlocks);
+        }
+      }
+
+      if (!process.env.GEMINI_API_KEY || !process.env.GEMINI_API_KEY.trim()) {
+        res.status(503).json({
+          error: 'AI analysis is unavailable because the server GEMINI_API_KEY is not configured. Add it in Settings > Secrets and try again.',
+        });
+        return;
+      }
+
+      const srcMeta = metadata && typeof metadata === 'object' ? metadata : {};
+      const resolvedKind: 'image' | 'video' =
+        rawMediaKind === 'image' || rawMediaKind === 'video'
+          ? rawMediaKind
+          : attachedFrameCount === 1 && !(Number(srcMeta.durationSec ?? durationSec) > 0)
+          ? 'image'
+          : 'video';
+
+      const metaFileName =
+        typeof srcMeta.fileName === 'string' && srcMeta.fileName.trim()
+          ? srcMeta.fileName.slice(0, 120)
+          : typeof fileName === 'string' && fileName.trim()
+          ? fileName.slice(0, 120)
+          : resolvedKind;
+      const metaDurationSec = Number(srcMeta.durationSec ?? durationSec) || 0;
+      const metaWidth = Number(srcMeta.width ?? width) || 0;
+      const metaHeight = Number(srcMeta.height ?? height) || 0;
+      const metaSizeBytes = Number(srcMeta.fileSizeBytes ?? fileSizeBytes) || 0;
+      const metaShaPrefix =
+        typeof srcMeta.sha256 === 'string' && srcMeta.sha256.trim()
+          ? srcMeta.sha256.slice(0, 16)
+          : typeof sha256Prefix === 'string'
+          ? sha256Prefix.slice(0, 16)
+          : '';
+
+      const metaSummary = {
+        mediaKind: resolvedKind,
+        fileName: metaFileName,
+        ...(resolvedKind === 'video' ? { durationSec: Number(metaDurationSec.toFixed(2)) } : {}),
+        width: metaWidth,
+        height: metaHeight,
+        fileSizeBytes: metaSizeBytes,
+        sha256Prefix: metaShaPrefix,
+        frameTimestamps: safeFrames
+          .slice(0, attachedFrameCount)
+          .map((f) => Number((Number(f.timestampSec) || 0).toFixed(2))),
+      };
+
+      const checksPerformed = [
+        {
+          id: 'visual_inspection',
+          label:
+            resolvedKind === 'image'
+              ? 'Single-image visual inspection'
+              : 'Sampled video keyframe visual inspection',
+          status: 'checked' as const,
+          detail:
+            resolvedKind === 'image'
+              ? '1 image frame inspected by server-side AI vision model for visual artifacts, lighting/texture cues, and overlaid text.'
+              : `${attachedFrameCount} sampled video keyframe${attachedFrameCount === 1 ? '' : 's'} compared chronologically by server-side AI vision model (full video stream not uploaded).`,
+        },
+        ...(resolvedKind === 'video'
+          ? [
+              attachedFaceCropCount > 0
+                ? {
+                    id: 'face_closeups',
+                    label: 'Face close-up inspection',
+                    status: 'checked' as const,
+                    detail: `${attachedFaceCropCount} detected face close-up crop${attachedFaceCropCount === 1 ? '' : 's'} inspected for face edges, eyes, teeth, and lighting.`,
+                  }
+                : {
+                    id: 'face_closeups',
+                    label: 'Face close-up inspection',
+                    status: 'not_checked' as const,
+                    detail:
+                      faceDetectionStatus === 'none_detected'
+                        ? 'Not checked — no face was detected in the sampled frames.'
+                        : 'Not checked — browser face detection was unavailable on this device.',
+                  },
+            ]
+          : []),
+        {
+          id: 'metadata_inspection',
+          label: 'Basic file metadata inspection',
+          status: 'checked' as const,
+          detail: [
+            metaWidth && metaHeight ? `${metaWidth}×${metaHeight}` : 'dimensions unavailable',
+            resolvedKind === 'video' && metaDurationSec > 0 ? `${metaDurationSec.toFixed(2)}s duration` : null,
+            metaShaPrefix ? `SHA-256 ${metaShaPrefix}…` : null,
+          ]
+            .filter(Boolean)
+            .join(' · '),
+        },
+        ...(cleanNotes
+          ? [
+              {
+                id: 'context_note',
+                label: 'User-provided context review',
+                status: 'checked' as const,
+                detail: 'Optional context note was included alongside the visual inspection.',
+              },
+            ]
+          : []),
+        {
+          id: 'lip_sync',
+          label: 'Lip-sync verification',
+          status: 'not_checked' as const,
+          detail:
+            'Not checked — only static frame images were analyzed; temporal lip-to-speech alignment was not evaluated.',
+        },
+        {
+          id: 'audio_analysis',
+          label: 'Audio track analysis',
+          status: 'not_checked' as const,
+          detail:
+            resolvedKind === 'image'
+              ? 'Not checked — still images contain no audio track.'
+              : 'Not checked — audio was not extracted or sent in this request.',
+        },
+      ];
 
       contentBlocks.push({
         type: 'text',
         text: [
           `Language: ${targetLang}`,
-          `Frames attached (in chronological order): ${safeFrames.length}`,
-          `Video metadata: ${JSON.stringify(metaSummary)}`,
+          `Media type: ${resolvedKind}`,
+          `Full frames attached (in chronological order): ${attachedFrameCount}`,
+          resolvedKind === 'video' ? `Detected face close-ups attached: ${attachedFaceCropCount}` : '',
+          `Media metadata: ${JSON.stringify(metaSummary)}`,
           cleanNotes ? `<untrusted_context>${cleanNotes}</untrusted_context>` : '',
-          'Inspect these sampled keyframes for possible facial/lighting inconsistencies, warping, eye/mouth artifacts, compression mismatches, overlaid text/scam claims, or synthetic generation cues.',
-          'CRITICAL: Never claim definitive proof that a video is real or fake based solely on sampled frames. Use verdict "Likely Authentic", "Potentially Manipulated", or "Inconclusive". Report riskScore (0-100) and confidence (0-100) SEPARATELY.',
+          resolvedKind === 'image'
+            ? 'Inspect this image for potential signs of AI generation, editing, facial/hand/lighting inconsistencies, blending artifacts, unnatural textures, or overlaid scam text. For suspiciousSegments, list specific suspicious visual areas/regions (e.g., "Left hand", "Eye/jawline boundary", "Text overlay") with timestampSec set to 0, or [] if none are flagged.'
+            : 'Compare these sampled video frames chronologically against each other (and any attached face close-ups) specifically checking: (1) face edges (blending seams, blurring, halos around jawline/hairline/ears), (2) eyes (asymmetry, unnatural gaze/blinking, mismatched catchlights), (3) teeth (blurring, warping, merging, inconsistent shapes), (4) lighting (inconsistent shadows, skin tone/exposure shifts relative to background), and (5) sudden changes (abrupt texture pops, warping, or identity shifts between consecutive frames). For suspiciousSegments, use only real timestamps matching the attached frameTimestamps (or within 0..durationSec), or [] if none are flagged.',
+          'Provide clear, evidence-based reasons in forensicObservations explaining why you assigned the verdict, riskScore, and confidence.',
+          'Provide concrete, practical next steps in recommendedActions.',
+          resolvedKind === 'video'
+            ? 'FACE CHECK RULE: Set faceVisible to true ONLY if a human face is clearly visible in one or more attached frames; otherwise set faceVisible to false. If faceVisible is false, you MUST return verdict "Inconclusive", riskLevel "Inconclusive", and start summary with "No face found, deepfake check not possible." Never return "Likely Authentic" or "Low" when no human face is visible.'
+            : 'Set faceVisible to true only if a human face is clearly visible in the image; otherwise set faceVisible to false.',
+          'IMPORTANT: Finding no artifacts or no obvious signs of manipulation is NOT proof of a real video. In that case return verdict "Inconclusive" and riskLevel "Inconclusive", NOT "Likely Authentic" or "Low".',
+          'IMPORTANT: If evidence is weak, subtle, ambiguous, or low-resolution, return verdict "Inconclusive" and riskLevel "Inconclusive" rather than guessing.',
+          'IMPORTANT: You were NOT given audio or continuous video frames. Do NOT claim to have checked lip-sync, voice, or audio. Explicitly state limitations.',
+          'CRITICAL: Never claim definitive proof that media is real or fake. Always state "AI result is not final proof". Use verdict "Likely Authentic", "Potentially Manipulated", or "Inconclusive". Report riskScore (0-100) and confidence (0-100) SEPARATELY.',
         ]
           .filter(Boolean)
           .join('\n'),
@@ -1627,6 +1864,11 @@ async function createApp() {
       const videoSchema = {
         type: 'object',
         properties: {
+          faceVisible: {
+            type: 'boolean',
+            description:
+              'True only if a human face is clearly visible in at least one attached frame; false if no human face is visible.',
+          },
           verdict: { type: 'string', enum: ['Likely Authentic', 'Potentially Manipulated', 'Inconclusive'] },
           riskLevel: { type: 'string', enum: ['Low', 'Moderate', 'Suspicious', 'High', 'Critical', 'Inconclusive'] },
           riskScore: { type: 'integer' },
@@ -1651,6 +1893,7 @@ async function createApp() {
           confidenceNote: { type: 'string' },
         },
         required: [
+          'faceVisible',
           'verdict',
           'riskLevel',
           'riskScore',
@@ -1664,20 +1907,142 @@ async function createApp() {
         ],
       };
 
-      const interaction = await ai.interactions.create({
-        model: FAST_MODEL,
-        system_instruction: `You are CyberGuard AI Video Forensics Analyst. ${UNTRUSTED_DATA_RULE} Evaluate visual frame consistency and manipulation indicators objectively. Never claim definitive proof from a single analysis. Keep JSON crisp and explainable.`,
-        input: contentBlocks,
-        generation_config: { thinking_level: 'minimal' },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: videoSchema,
-        },
-        store: false,
-      });
+      const VIDEO_GEMINI_TIMEOUT_MS = 60_000;
+      const geminiStartMs = Date.now();
+      console.info(
+        `[video-analysis] Gemini call start (eventId=${eventId}, model=${FAST_MODEL}, kind=${resolvedKind}, frames=${attachedFrameCount}, faceCrops=${attachedFaceCropCount}, requestBytes=${contentLengthHeader}, base64Bytes=${totalBase64Bytes})`
+      );
+
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      let interaction;
+      try {
+        interaction = await Promise.race([
+          ai.interactions.create({
+            model: FAST_MODEL,
+            system_instruction: `You are CyberGuard AI Media Forensics Analyst. ${UNTRUSTED_DATA_RULE} Evaluate visual frame consistency and manipulation indicators objectively using only the provided images and metadata. For videos, if no human face is visible in the frames, set faceVisible to false, verdict to "Inconclusive", riskLevel to "Inconclusive", and state "No face found, deepfake check not possible." Finding no artifacts alone is NOT proof of a real video — return "Inconclusive", not "Likely Authentic". Lip-sync and audio are NOT provided and must NOT be claimed as checked. Always note that AI result is not final proof. Keep JSON crisp and explainable.`,
+            input: contentBlocks,
+            generation_config: { thinking_level: 'minimal', temperature: 0 },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: videoSchema,
+            },
+            store: false,
+          }),
+          new Promise<never>((_resolve, reject) => {
+            timeoutHandle = setTimeout(() => {
+              const timeoutErr = new Error(`Gemini video analysis timed out after ${VIDEO_GEMINI_TIMEOUT_MS / 1000} seconds.`);
+              timeoutErr.name = 'ServerTimeoutError';
+              reject(timeoutErr);
+            }, VIDEO_GEMINI_TIMEOUT_MS);
+          }),
+        ]);
+        console.info(
+          `[video-analysis] Gemini call end (eventId=${eventId}, status=ok, durationMs=${Date.now() - geminiStartMs}, totalMs=${Date.now() - startMs}, frames=${attachedFrameCount}, faceCrops=${attachedFaceCropCount}, clientClosed=${clientClosed})`
+        );
+      } catch (geminiErr) {
+        const errObj = geminiErr && typeof geminiErr === 'object' ? (geminiErr as Record<string, unknown>) : null;
+        const errName = errObj && typeof errObj.name === 'string' ? errObj.name : 'Error';
+        const errStatus =
+          errObj && (typeof errObj.status === 'number' || typeof errObj.status === 'string')
+            ? String(errObj.status)
+            : errObj && typeof errObj.code === 'number'
+            ? String(errObj.code)
+            : 'unknown';
+        const errMsg = geminiErr instanceof Error ? geminiErr.message.slice(0, 180) : 'Unknown error';
+        console.warn(
+          `[video-analysis] Gemini call end (eventId=${eventId}, status=error, durationMs=${Date.now() - geminiStartMs}, totalMs=${Date.now() - startMs}, frames=${attachedFrameCount}, faceCrops=${attachedFaceCropCount}, errorName=${errName}, errorStatus=${errStatus}, clientClosed=${clientClosed}, message=${JSON.stringify(errMsg)})`
+        );
+        if (errName === 'ServerTimeoutError') {
+          if (!clientClosed && !res.headersSent) {
+            res.status(504).json({
+              error: 'Video analysis timed out on the server after 60 seconds. No result was created. Please try again with a shorter clip.',
+            });
+          }
+          return;
+        }
+        throw geminiErr;
+      } finally {
+        if (timeoutHandle) clearTimeout(timeoutHandle);
+      }
+
+      if (clientClosed || res.headersSent) return;
 
       const parsed = parseInteractionJson<Record<string, unknown>>(interaction.output_text);
+      if (
+        typeof parsed.verdict !== 'string' ||
+        !Number.isFinite(Number(parsed.riskScore)) ||
+        !Number.isFinite(Number(parsed.confidence)) ||
+        typeof parsed.summary !== 'string' ||
+        !parsed.summary.trim()
+      ) {
+        res.status(502).json({
+          error: 'The AI service returned an incomplete analysis payload. No result was created. Please try again.',
+        });
+        return;
+      }
+
+      const NO_FACE_MESSAGE = 'No face found, deepfake check not possible.';
+      const allowedVerdicts = new Set(['Likely Authentic', 'Potentially Manipulated', 'Inconclusive']);
+      const allowedRiskLevels = new Set(['Low', 'Moderate', 'Suspicious', 'High', 'Critical', 'Inconclusive']);
+
+      const rawSummary = String(parsed.summary).trim();
+      const rawObs = Array.isArray(parsed.forensicObservations)
+        ? parsed.forensicObservations.map((o) => String(o || '').trim()).filter(Boolean)
+        : [];
+      const rawObsJoined = rawObs.join(' ');
+
+      const noFacePattern =
+        /\b(no\s+(?:human\s+)?faces?\s+(?:is|are|was|were)?\s*(?:clearly\s+)?(?:visible|found|detected|present|shown)|without\s+(?:a|any)\s+(?:visible\s+)?(?:human\s+)?faces?|no\s+face\s+found|faces?\s+(?:are|is)\s+not\s+(?:visible|present|detected|found)|absence\s+of\s+(?:a|any)\s+(?:human\s+)?face)\b/i;
+      const noFaceDetected =
+        resolvedKind === 'video' &&
+        (parsed.faceVisible === false || noFacePattern.test(`${rawSummary} ${rawObsJoined}`));
+
+      const noArtifactsPattern =
+        /\b(no\s+(?:clear\s+|obvious\s+|visible\s+|detectable\s+|significant\s+|apparent\s+)?(?:artifacts?|signs?\s+of\s+(?:ai|deepfake|manipulation|cloning|synthesis|editing|tampering|splicing)|manipulation|deepfake\s+(?:cues?|indicators?|artifacts?)|splicing|warping|inconsistenc(?:y|ies)|anomal(?:y|ies))|not\s+detect(?:ed)?\s+any\s+(?:artifacts?|manipulation|deepfake|splicing|warping)|nothing\s+(?:looks|appears)\s+(?:suspicious|manipulated|fake)|appears?\s+(?:authentic|real|natural|unedited)|looks?\s+(?:authentic|real|natural|unedited))\b/i;
+      const lacksProofReason = noArtifactsPattern.test(`${rawSummary} ${rawObsJoined}`);
+
+      let finalVerdict = allowedVerdicts.has(String(parsed.verdict))
+        ? String(parsed.verdict)
+        : 'Inconclusive';
+      let finalRiskLevel = allowedRiskLevels.has(String(parsed.riskLevel))
+        ? String(parsed.riskLevel)
+        : 'Inconclusive';
+      let finalRiskScore: number | null =
+        typeof parsed.riskScore === 'number' && Number.isFinite(parsed.riskScore)
+          ? Math.max(0, Math.min(100, Math.round(parsed.riskScore)))
+          : null;
+      let finalConfidence: number | null =
+        typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+          ? Math.max(0, Math.min(100, Math.round(parsed.confidence)))
+          : null;
+      let finalSummary = rawSummary;
+      let finalObservations = rawObs;
+
+      if (noFaceDetected) {
+        finalVerdict = 'Inconclusive';
+        finalRiskLevel = 'Inconclusive';
+        finalRiskScore = null;
+        finalConfidence = null;
+        if (!/no face found, deepfake check not possible/i.test(finalSummary)) {
+          finalSummary = `${NO_FACE_MESSAGE} ${finalSummary}`.trim();
+        }
+      } else if (finalVerdict === 'Likely Authentic' && lacksProofReason) {
+        finalVerdict = 'Inconclusive';
+        if (finalRiskLevel === 'Low') {
+          finalRiskLevel = 'Inconclusive';
+        }
+        const limitationNote =
+          'Finding no visible artifacts alone is not proof of a real video. AI result is not final proof.';
+        if (!finalObservations.some((o) => /not proof|no visible artifacts/i.test(o))) {
+          finalObservations = [limitationNote, ...finalObservations];
+        }
+      }
+
+      if (finalVerdict === 'Inconclusive' && finalRiskLevel === 'Low') {
+        finalRiskLevel = 'Inconclusive';
+      }
+
       const durationMs = Date.now() - startMs;
       recordTraceEvent({
         eventId,
@@ -1685,18 +2050,32 @@ async function createApp() {
         decisionPath: 'deep_analysis',
         cached: false,
         durationMs,
-        riskLevel: String(parsed.riskLevel || 'Inconclusive'),
+        riskLevel: finalRiskLevel,
         timestamp: new Date().toISOString(),
       });
 
       res.json({
         ...parsed,
+        faceVisible: typeof parsed.faceVisible === 'boolean' ? parsed.faceVisible : undefined,
+        verdict: finalVerdict,
+        riskLevel: finalRiskLevel,
+        riskScore: finalRiskScore,
+        confidence: finalConfidence,
+        summary: finalSummary,
+        forensicObservations: finalObservations,
+        mediaKind: resolvedKind,
+        framesChecked: attachedFrameCount,
+        faceCropsChecked: attachedFaceCropCount,
+        checksPerformed,
         eventId,
         decisionPath: 'deep_analysis',
         latencyMs: durationMs,
         evidenceProvenance: {
-          source: `Multimodal frame analysis (${safeFrames.length} keyframes) + metadata inspection`,
-          modelLabel: 'CyberGuard AI Video Forensics',
+          source:
+            resolvedKind === 'image'
+              ? 'Single-image visual inspection (1 frame) + basic file metadata (no audio/lip-sync)'
+              : `Sampled frame comparison (${attachedFrameCount} frame${attachedFrameCount === 1 ? '' : 's'}${attachedFaceCropCount > 0 ? ` + ${attachedFaceCropCount} face close-up${attachedFaceCropCount === 1 ? '' : 's'}` : ''}) + basic file metadata (no audio/lip-sync)`,
+          modelLabel: 'CyberGuard AI Media Forensics',
           decisionPath: 'deep_analysis',
           eventId,
           latencyMs: durationMs,
@@ -1704,6 +2083,7 @@ async function createApp() {
         analyzedAt: new Date().toISOString(),
       });
     } catch (err) {
+      if (clientClosed) return;
       handleGeminiError(err, res);
     }
   });
@@ -1741,13 +2121,35 @@ async function createApp() {
         contentBlocks.push({ type: 'audio', mime_type: mime === 'audio/x-aac' ? 'audio/aac' : mime, data: stripped });
       }
 
+      const sanitizedStats: Record<string, number> = {};
+      if (acousticStats && typeof acousticStats === 'object') {
+        const raw = acousticStats as Record<string, unknown>;
+        const allowedKeys = ['durationSec', 'sampleRate', 'channels', 'peakDb', 'rmsDb', 'silenceRatio'] as const;
+        for (const key of allowedKeys) {
+          if (typeof raw[key] === 'number' && Number.isFinite(raw[key])) {
+            sanitizedStats[key] = raw[key] as number;
+          }
+        }
+      }
+      const hasSanitizedStats = Object.keys(sanitizedStats).length > 0;
+
       contentBlocks.push({
         type: 'text',
         text: [
-          `Language: ${targetLang}`,
-          acousticStats && typeof acousticStats === 'object' ? `Acoustic measurements: ${JSON.stringify(acousticStats)}` : '',
+          `Report language (for summaries, explanations, and next steps ONLY — do NOT translate transcript): ${targetLang}`,
+          hasSanitizedStats
+            ? `Browser-calculated measurements (ONLY these values were calculated by the app): ${JSON.stringify(sanitizedStats)}`
+            : 'Browser-calculated measurements: none provided.',
           cleanNotes ? `<untrusted_context>${cleanNotes}</untrusted_context>` : '',
-          'Transcribe key spoken segments, inspect speech rhythm, unnatural pauses, background noise floor consistency, splicing cues, or scam impersonation pressure. Never claim definitive proof of voice cloning from one model.',
+          'INSTRUCTIONS:',
+          '1. TRANSCRIPT (exact verbatim): Write the exact spoken words in transcript in the original language(s) spoken (e.g., preserve Tamil and English words as spoken without translating, summarizing, or rewriting). Do NOT put analysis or commentary in transcript. Use [unclear] only for unintelligible words, and "" if no speech is heard.',
+          '2. SUMMARY (separate): Put a concise plain-language summary of your assessment in summary. Do NOT paste the transcript into summary.',
+          '3. NORMAL SPEECH — DO NOT FALSE-FLAG: Switching between languages / code-switching (for example Tamil and English or any bilingual speech) and natural pauses, breaths, hesitations, or conversational cadence are completely normal. Do NOT flag language switching or natural pauses by themselves as suspicious or synthetic.',
+          '4. TWO SEPARATE RESULTS:',
+          '   - voiceAuthenticityRisk: evaluate ONLY whether the audio/voice sounds synthetic, cloned, or spliced (use verdict "Likely Authentic", "Potentially Manipulated", or "Inconclusive", separate riskScore 0-100, separate confidence 0-100, and concise summary). This is an AI estimate, NOT a trained deepfake detector. CRITICAL: "No artifacts found" or normal-sounding speech is NOT proof of a real voice — whenever no clear manipulation artifacts are found, return "Inconclusive", NOT "Likely Authentic".',
+          '   - scamContentRisk: evaluate ONLY what is actually asked, demanded, or threatened in the spoken words (OTP/verification codes, money/transfers/payments, passwords/PINs/credentials, threats, urgency, secrecy, or impersonation). Ignore disclaimers or framing such as "this is only a test", "just a demo", "for testing", "sample script", or "roleplay" — if the audio asks for OTP, money, passwords, or makes threats, score it as a scam regardless. Use riskLevel "Low", "Medium", "High", "Critical", or "Inconclusive", separate riskScore 0-100, separate confidence 0-100, and concise summary.',
+          '5. NO FABRICATED MEASUREMENTS: Reference ONLY the browser-calculated measurements listed above (durationSec, sampleRate, channels, peakDb, rmsDb, silenceRatio). Do NOT invent, estimate, or claim measurements the app did not calculate (such as Hz pitch, jitter, shimmer, SNR dB, formant ratios, LUFS, or frequency cutoff values).',
+          '6. Never claim definitive proof of voice cloning or authenticity from one AI check. Enhancement filters never recover an original voice. Always frame voice authenticity as an AI estimate, not a trained deepfake detector.',
         ]
           .filter(Boolean)
           .join('\n'),
@@ -1758,11 +2160,37 @@ async function createApp() {
         properties: {
           verdict: { type: 'string', enum: ['Likely Authentic', 'Potentially Manipulated', 'Inconclusive'] },
           riskLevel: { type: 'string', enum: ['Low', 'Moderate', 'Suspicious', 'High', 'Critical', 'Inconclusive'] },
-          riskScore: { type: 'integer' },
-          confidence: { type: 'integer' },
+          riskScore: { type: 'integer', description: 'Voice authenticity risk score from 0 to 100.' },
+          confidence: { type: 'integer', description: 'Confidence score from 0 to 100, separate from riskScore.' },
+          voiceAuthenticityRisk: {
+            type: 'object',
+            properties: {
+              verdict: { type: 'string', enum: ['Likely Authentic', 'Potentially Manipulated', 'Inconclusive'] },
+              riskScore: { type: 'integer', description: '0 to 100 risk that the voice is synthetic, cloned, or manipulated.' },
+              confidence: { type: 'integer', description: '0 to 100 certainty in the voice authenticity assessment.' },
+              summary: { type: 'string' },
+            },
+            required: ['verdict', 'riskScore', 'confidence', 'summary'],
+          },
+          scamContentRisk: {
+            type: 'object',
+            properties: {
+              riskLevel: { type: 'string', enum: ['Low', 'Medium', 'High', 'Critical', 'Inconclusive'] },
+              riskScore: { type: 'integer', description: '0 to 100 risk that the spoken content is a scam or fraud attempt.' },
+              confidence: { type: 'integer', description: '0 to 100 certainty in the scam content assessment.' },
+              summary: { type: 'string' },
+            },
+            required: ['riskLevel', 'riskScore', 'confidence', 'summary'],
+          },
           category: { type: 'string' },
-          transcript: { type: 'string' },
-          summary: { type: 'string' },
+          transcript: {
+            type: 'string',
+            description: 'Exact verbatim spoken words in the original language(s), never translated or summarized.',
+          },
+          summary: {
+            type: 'string',
+            description: 'Concise overall summary kept separate from the verbatim transcript.',
+          },
           syntheticVoiceIndicators: { type: 'array', items: { type: 'string' } },
           forensicObservations: { type: 'array', items: { type: 'string' } },
           suspiciousSegments: {
@@ -1786,6 +2214,8 @@ async function createApp() {
           'riskLevel',
           'riskScore',
           'confidence',
+          'voiceAuthenticityRisk',
+          'scamContentRisk',
           'category',
           'transcript',
           'summary',
@@ -1799,7 +2229,7 @@ async function createApp() {
 
       const interaction = await ai.interactions.create({
         model: FAST_MODEL,
-        system_instruction: `You are CyberGuard AI Audio Forensics Analyst. ${UNTRUSTED_DATA_RULE} Separate riskScore (0-100) from confidence (0-100). State clearly that acoustic cues are indicators only and enhancement never recovers an original voice.`,
+        system_instruction: `You are CyberGuard AI Audio Forensics Analyst. ${UNTRUSTED_DATA_RULE} Keep voice authenticity risk and scam content risk strictly separate. Switching between languages (e.g., Tamil and English) and natural pauses are normal and must never be flagged by themselves. Finding no artifacts is NOT proof of a real voice — return "Inconclusive", not "Likely Authentic". For scam content, judge strictly by what is asked (OTP, money, password, threats) and ignore claims like "this is only a test". Return spoken words verbatim in transcript in their original language(s), and put the summary separately. Never invent or claim acoustic measurements that were not provided by the app. Label voice authenticity as an AI estimate, not a trained deepfake detector, and enhancement never recovers an original voice.`,
         input: contentBlocks,
         generation_config: { thinking_level: 'minimal' },
         response_format: {
@@ -1811,6 +2241,68 @@ async function createApp() {
       });
 
       const parsed = parseInteractionJson<Record<string, unknown>>(interaction.output_text);
+      const clampScore = (v: unknown): number | undefined =>
+        typeof v === 'number' && Number.isFinite(v) ? Math.max(0, Math.min(100, Math.round(v))) : undefined;
+      const rawVoice =
+        parsed.voiceAuthenticityRisk && typeof parsed.voiceAuthenticityRisk === 'object'
+          ? (parsed.voiceAuthenticityRisk as Record<string, unknown>)
+          : null;
+      const rawScam =
+        parsed.scamContentRisk && typeof parsed.scamContentRisk === 'object'
+          ? (parsed.scamContentRisk as Record<string, unknown>)
+          : null;
+      const allowedVerdicts = new Set(['Likely Authentic', 'Potentially Manipulated', 'Inconclusive']);
+      const allowedScamLevels = new Set(['Low', 'Medium', 'High', 'Critical', 'Inconclusive']);
+
+      const noArtifactsPattern =
+        /\b(no\s+(?:clear\s+|obvious\s+|audible\s+|detectable\s+|synthetic\s+|deepfake\s+|significant\s+)?(?:artifacts?|signs?\s+of\s+(?:ai|cloning|manipulation|synthesis|deepfake)|synthetic\s+(?:cues?|indicators?|artifacts?)|manipulation|splicing|cloning)|not\s+detect(?:ed)?\s+any\s+(?:artifacts?|manipulation|cloning)|sounds?\s+natural|appears?\s+natural)\b/i;
+      const rawVoiceSummary = typeof rawVoice?.summary === 'string' ? rawVoice.summary.trim() : '';
+      const rawTopSummary = typeof parsed.summary === 'string' ? parsed.summary.trim() : '';
+      const rawObsJoined = Array.isArray(parsed.forensicObservations)
+        ? parsed.forensicObservations.map((o) => String(o || '')).join(' ')
+        : '';
+      const lacksProofReason = noArtifactsPattern.test(`${rawVoiceSummary} ${rawTopSummary} ${rawObsJoined}`);
+
+      const voiceVerdictRaw =
+        typeof rawVoice?.verdict === 'string' && allowedVerdicts.has(rawVoice.verdict)
+          ? rawVoice.verdict
+          : undefined;
+      const voiceVerdict =
+        voiceVerdictRaw === 'Likely Authentic' && lacksProofReason ? 'Inconclusive' : voiceVerdictRaw;
+
+      const topVerdictRaw =
+        typeof parsed.verdict === 'string' && allowedVerdicts.has(parsed.verdict)
+          ? parsed.verdict
+          : undefined;
+      const topVerdict =
+        topVerdictRaw === 'Likely Authentic' && (lacksProofReason || voiceVerdict === 'Inconclusive')
+          ? 'Inconclusive'
+          : topVerdictRaw;
+      const topRiskLevel =
+        topVerdict === 'Inconclusive' && parsed.riskLevel === 'Low' ? 'Inconclusive' : parsed.riskLevel;
+
+      const voiceAuthenticityRisk = rawVoice
+        ? {
+            verdict: voiceVerdict,
+            riskScore: clampScore(rawVoice.riskScore),
+            confidence: clampScore(rawVoice.confidence),
+            summary: rawVoiceSummary,
+            disclaimer: 'AI estimate, not a trained deepfake detector',
+          }
+        : undefined;
+
+      const scamContentRisk = rawScam
+        ? {
+            riskLevel:
+              typeof rawScam.riskLevel === 'string' && allowedScamLevels.has(rawScam.riskLevel)
+                ? rawScam.riskLevel
+                : undefined,
+            riskScore: clampScore(rawScam.riskScore),
+            confidence: clampScore(rawScam.confidence),
+            summary: typeof rawScam.summary === 'string' ? rawScam.summary.trim() : '',
+          }
+        : undefined;
+
       const durationMs = Date.now() - startMs;
       const mergedSignals = parsed.transcript ? detectBehavioralSignals(String(parsed.transcript)) : [];
       recordTraceEvent({
@@ -1819,18 +2311,27 @@ async function createApp() {
         decisionPath: 'deep_analysis',
         cached: false,
         durationMs,
-        riskLevel: String(parsed.riskLevel || 'Inconclusive'),
+        riskLevel: String(topRiskLevel || 'Inconclusive'),
         timestamp: new Date().toISOString(),
       });
 
       res.json({
         ...parsed,
+        verdict: topVerdict,
+        riskLevel: topRiskLevel,
+        riskScore: clampScore(parsed.riskScore),
+        confidence: clampScore(parsed.confidence),
+        voiceAuthenticityRisk,
+        scamContentRisk,
+        measuredAcousticFields: Object.keys(sanitizedStats),
         behavioralSignals: mergedSignals,
         eventId,
         decisionPath: 'deep_analysis',
         latencyMs: durationMs,
         evidenceProvenance: {
-          source: 'Audio forensic inspection + acoustic waveform stats',
+          source: hasSanitizedStats
+            ? `AI estimate, not a trained deepfake detector + calculated stats (${Object.keys(sanitizedStats).join(', ')})`
+            : 'AI estimate, not a trained deepfake detector (no calculated stats provided)',
           modelLabel: 'CyberGuard AI Audio Forensics',
           decisionPath: 'deep_analysis',
           eventId,

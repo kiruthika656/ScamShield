@@ -56,6 +56,13 @@ export interface EvidenceProvenance {
   latencyMs?: number;
 }
 
+export interface AnalysisCheckItem {
+  id: string;
+  label: string;
+  status: 'checked' | 'not_checked';
+  detail: string;
+}
+
 export interface BrowserProtectionConfig {
   mode: 'standard' | 'advanced' | 'custom';
   allowlist: string[];
@@ -113,7 +120,7 @@ export interface AnalysisRecord {
   inputLabel: string;
   inputPreview: string;
   riskLevel: RiskLevel;
-  riskScore: number;
+  riskScore?: number;
   confidence?: number;
   verdict?: MediaVerdict;
   category: string;
@@ -143,7 +150,24 @@ export interface AnalysisRecord {
     audioAssessment: string;
     syncAnalysis: string;
   };
+  audioDualResults?: {
+    voiceAuthenticityRisk: {
+      verdict?: MediaVerdict;
+      riskScore?: number;
+      confidence?: number;
+      summary: string;
+    };
+    scamContentRisk: {
+      riskLevel?: RiskLevel;
+      riskScore?: number;
+      confidence?: number;
+      summary: string;
+    };
+  };
   evidenceProvenance?: EvidenceProvenance;
+  checksPerformed?: AnalysisCheckItem[];
+  framesChecked?: number;
+  faceCropsChecked?: number;
   eventId?: string;
   decisionPath?: 'fast_path' | 'deep_analysis';
   latencyMs?: number;

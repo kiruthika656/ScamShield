@@ -3,7 +3,7 @@ import { AlertTriangle, Minus, Plus, ShieldCheck } from 'lucide-react';
 import type { ScamReport } from '../types';
 
 interface RadialGaugeProps {
-  value: number;
+  value: number | null | undefined;
   max?: number;
   size?: number;
   strokeWidth?: number;
@@ -54,8 +54,9 @@ export function RadialGauge({
   sublabel,
   tone = 'cyan',
 }: RadialGaugeProps) {
-  const safeVal = Math.max(0, Math.min(max, Math.round(value)));
-  const ratio = safeVal / max;
+  const hasValue = typeof value === 'number' && Number.isFinite(value);
+  const safeVal = hasValue ? Math.max(0, Math.min(max, Math.round(value))) : 0;
+  const ratio = hasValue ? safeVal / max : 0;
   const r = (size - strokeWidth) / 2 - 4;
   const cx = size / 2;
   const cy = size / 2;
@@ -63,7 +64,7 @@ export function RadialGauge({
   const circumference = 2 * Math.PI * r;
   const trackLen = circumference * arcFraction;
   const progressLen = trackLen * ratio;
-  const gradId = `gauge-${tone}-${size}-${safeVal}`;
+  const gradId = `gauge-${tone}-${size}-${hasValue ? safeVal : 'na'}`;
   const palette = TONE_MAP[tone];
 
   return (
@@ -95,26 +96,33 @@ export function RadialGauge({
               strokeDasharray={`${trackLen} ${circumference}`}
               strokeLinecap="round"
             />
-            <circle
-              cx={cx}
-              cy={cy}
-              r={r}
-              fill="none"
-              stroke={`url(#${gradId})`}
-              strokeWidth={strokeWidth}
-              strokeDasharray={`${progressLen} ${circumference}`}
-              strokeLinecap="round"
-              filter={`url(#${gradId}-glow)`}
-              style={{ transition: 'stroke-dasharray 0.7s cubic-bezier(0.22, 1, 0.36, 1)' }}
-            />
+            {hasValue && (
+              <circle
+                cx={cx}
+                cy={cy}
+                r={r}
+                fill="none"
+                stroke={`url(#${gradId})`}
+                strokeWidth={strokeWidth}
+                strokeDasharray={`${progressLen} ${circumference}`}
+                strokeLinecap="round"
+                filter={`url(#${gradId}-glow)`}
+                style={{ transition: 'stroke-dasharray 0.7s cubic-bezier(0.22, 1, 0.36, 1)' }}
+              />
+            )}
           </g>
         </svg>
 
         <div className="absolute inset-0 flex flex-col items-center justify-center text-center">
-          <span className="font-mono font-bold tabular-nums text-white tracking-tight" style={{ fontSize: Math.round(size * 0.25) }}>
-            {safeVal}
+          <span
+            className="font-mono font-bold tabular-nums text-white tracking-tight"
+            style={{ fontSize: hasValue ? Math.round(size * 0.25) : Math.round(size * 0.16) }}
+          >
+            {hasValue ? safeVal : 'N/A'}
           </span>
-          <span className="text-[11px] font-mono text-slate-400 -mt-0.5">/ {max}</span>
+          <span className="text-[11px] font-mono text-slate-400 -mt-0.5">
+            {hasValue ? `/ ${max}` : 'Not available'}
+          </span>
         </div>
       </div>
 

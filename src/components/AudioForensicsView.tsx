@@ -3,6 +3,7 @@ import {
   AlertCircle,
   AudioWaveform,
   CheckCircle2,
+  Download,
   GitCompare,
   Info,
   Loader2,
@@ -13,6 +14,12 @@ import {
 } from 'lucide-react';
 import type { AnalysisRecord } from '../types';
 import { analyzeAudioBuffer, type AudioAcousticStats } from '../lib/mediaForensics';
+import {
+  CLARITY_PRESETS,
+  renderEnhancedAudioBuffer,
+  type ClarityStrength,
+  type EnhancedAudioResult,
+} from '../lib/audioEnhancement';
 import { createId, formatTimestamp, getRiskFromScore, sha256Hex } from '../lib/storage';
 import { SUPPORTED_LANGUAGES } from '../data/seedData';
 import { AnalysisResultView } from './AnalysisResultView';
@@ -35,10 +42,13 @@ export function AudioForensicsView({
   onOpenIncidentResponse,
 }: AudioForensicsViewProps) {
   const waveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const enhancedWaveformCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const spectrogramCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const decodedBufferRef = useRef<AudioBuffer | null>(null);
+  const enhancedBufferRef = useRef<AudioBuffer | null>(null);
+  const renderIdRef = useRef(0);
 
   const [file, setFile] = useState<File | null>(null);
   const [sha256, setSha256] = useState('');
@@ -48,8 +58,12 @@ export function AudioForensicsView({
   const [decoding, setDecoding] = useState(false);
 
   const [playingMode, setPlayingMode] = useState<'none' | 'original' | 'enhanced'>('none');
-  const [clarityBoostDb, setClarityBoostDb] = useState(6);
-  const [highpassHz, setHighpassHz] = useState(90);
+  const [clarityStrength, setClarityStrength] = useState<ClarityStrength>('medium');
+  const [normalizeVolume, setNormalizeVolume] = useState(true);
+  const [enhancedResult, setEnhancedResult] = useState<EnhancedAudioResult | null>(null);
+  const [renderingEnhanced, setRenderingEnhanced] = useState(false);
+  const [enhanceError, setEnhanceError] = useState<string | null>(null);
+  const [sourceBufferVersion, setSourceBufferVersion] = useState(0);
 
   const [contextNote, setContextNote] = useState('');
   const [language, setLanguage] = useState(defaultLanguage);
@@ -124,6 +138,79 @@ export function AudioForensicsView({
     }
   }, [waveform, result, stats]);
 
+  // Draw enhanced waveform canvas (rendered from real OfflineAudioContext buffer)
+  useEffect(() => {
+    const canvas = enhancedWaveformCanvasRef.current;
+    const enhancedBars = enhancedResult?.waveform || [];
+    if (!canvas || enhancedBars.length === 0) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const w = canvas.width;
+    const h = canvas.height;
+    ctx.fillStyle = '#060B14';
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.strokeStyle = 'rgba(148,163,184,0.22)';
+    ctx.beginPath();
+    ctx.moveTo(0, h / 2);
+    ctx.lineTo(w, h / 2);
+    ctx.stroke();
+
+    const barW = w / enhancedBars.length;
+    enhancedBars.forEach((amp, i) => {
+      const barH = Math.max(2, amp * (h - 16));
+      const x = i * barW;
+      const y = (h - barH) / 2;
+      ctx.fillStyle = '#22D3EE';
+      ctx.fillRect(x + 1, y, Math.max(1.5, barW - 2), barH);
+    });
+  }, [enhancedResult]);
+
+  // Re-render enhanced audio via OfflineAudioContext whenever controls or source file change
+  useEffect(() => {
+    const sourceBuffer = decodedBufferRef.current;
+    if (!sourceBuffer || !stats) {
+      enhancedBufferRef.current = null;
+      setEnhancedResult(null);
+      setEnhanceError(null);
+      return;
+    }
+
+    const thisRenderId = ++renderIdRef.current;
+    setRenderingEnhanced(true);
+    setEnhanceError(null);
+
+    const timer = window.setTimeout(() => {
+      renderEnhancedAudioBuffer(sourceBuffer, {
+        strength: clarityStrength,
+        normalizeVolume,
+      })
+        .then((rendered) => {
+          if (renderIdRef.current !== thisRenderId) return;
+          enhancedBufferRef.current = rendered.buffer;
+          setEnhancedResult(rendered);
+        })
+        .catch((err) => {
+          if (renderIdRef.current !== thisRenderId) return;
+          enhancedBufferRef.current = null;
+          setEnhancedResult(null);
+          setEnhanceError(
+            err instanceof Error ? err.message : 'Unable to render enhanced audio buffer.'
+          );
+        })
+        .finally(() => {
+          if (renderIdRef.current === thisRenderId) {
+            setRenderingEnhanced(false);
+          }
+        });
+    }, 120);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [sourceBufferVersion, clarityStrength, normalizeVolume]);
+
   // Draw DFT spectrogram heatmap
   useEffect(() => {
     const canvas = spectrogramCanvasRef.current;
@@ -182,15 +269,19 @@ export function AudioForensicsView({
       setWaveform(analysis.waveform);
       setSpectrogram(analysis.spectrogramColumns);
 
-      // Decode reusable buffer for Web Audio playback
+      // Decode reusable buffer for Web Audio playback & offline enhancement
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const tmpCtx = new AudioCtx();
       try {
         decodedBufferRef.current = await tmpCtx.decodeAudioData(arrayBuf.slice(0));
+        setSourceBufferVersion((v) => v + 1);
       } finally {
         await tmpCtx.close().catch(() => {});
       }
     } catch (err) {
+      decodedBufferRef.current = null;
+      enhancedBufferRef.current = null;
+      setEnhancedResult(null);
       setError(err instanceof Error ? err.message : 'Unable to decode this audio file in your browser.');
     } finally {
       setDecoding(false);
@@ -198,7 +289,8 @@ export function AudioForensicsView({
   };
 
   const playAudio = (mode: 'original' | 'enhanced', startOffsetSec = 0) => {
-    if (!decodedBufferRef.current) return;
+    const bufferToPlay = mode === 'enhanced' ? enhancedBufferRef.current : decodedBufferRef.current;
+    if (!bufferToPlay) return;
     if (playingMode === mode && startOffsetSec === 0) {
       stopPlayback();
       return;
@@ -210,42 +302,26 @@ export function AudioForensicsView({
     audioCtxRef.current = ctx;
 
     const src = ctx.createBufferSource();
-    src.buffer = decodedBufferRef.current;
-
-    if (mode === 'enhanced') {
-      const hp = ctx.createBiquadFilter();
-      hp.type = 'highpass';
-      hp.frequency.value = highpassHz;
-
-      const peak = ctx.createBiquadFilter();
-      peak.type = 'peaking';
-      peak.frequency.value = 2800;
-      peak.Q.value = 1.1;
-      peak.gain.value = clarityBoostDb;
-
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.value = 7500;
-
-      const comp = ctx.createDynamicsCompressor();
-      comp.threshold.value = -24;
-      comp.ratio.value = 4;
-      comp.attack.value = 0.01;
-      comp.release.value = 0.18;
-
-      src.connect(hp);
-      hp.connect(peak);
-      peak.connect(lp);
-      lp.connect(comp);
-      comp.connect(ctx.destination);
-    } else {
-      src.connect(ctx.destination);
-    }
+    src.buffer = bufferToPlay;
+    src.connect(ctx.destination);
 
     src.onended = () => setPlayingMode('none');
     sourceNodeRef.current = src;
     setPlayingMode(mode);
-    src.start(0, Math.max(0, Math.min(decodedBufferRef.current.duration - 0.1, startOffsetSec)));
+    src.start(0, Math.max(0, Math.min(bufferToPlay.duration - 0.1, startOffsetSec)));
+  };
+
+  const handleDownloadEnhancedWav = () => {
+    if (!enhancedResult || !file) return;
+    const baseName = file.name.replace(/\.[^.]+$/, '') || 'audio';
+    const url = URL.createObjectURL(enhancedResult.wavBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${baseName}-enhanced.wav`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   };
 
   const handleReferenceAudio = async (selected: File | undefined) => {
@@ -281,16 +357,32 @@ export function AudioForensicsView({
         reader.readAsDataURL(file);
       });
 
+      const rawType = (file.type || '').toLowerCase().trim();
+      const lowerName = file.name.toLowerCase();
+      const audioMimeType =
+        rawType ||
+        (lowerName.endsWith('.wav')
+          ? 'audio/wav'
+          : lowerName.endsWith('.m4a')
+          ? 'audio/mp4'
+          : lowerName.endsWith('.aac')
+          ? 'audio/aac'
+          : lowerName.endsWith('.ogg')
+          ? 'audio/ogg'
+          : lowerName.endsWith('.webm')
+          ? 'audio/webm'
+          : 'audio/mpeg');
+
       const response = await fetch('/api/analyze/audio', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
-          audioDataUrl: dataUrl,
-          mimeType: file.type || 'audio/mpeg',
+          audioBase64: dataUrl,
+          audioMimeType,
           fileName: file.name,
           acousticStats: stats || undefined,
-          contextNote: contextNote.trim(),
+          notes: contextNote.trim(),
           language,
         }),
       });
@@ -300,7 +392,50 @@ export function AudioForensicsView({
         throw new Error(data.error || 'Audio forensic analysis failed. Please try again.');
       }
 
-      const riskScore = Number.isFinite(Number(data.riskScore)) ? Math.round(Number(data.riskScore)) : 50;
+      const clampScore = (v: unknown): number | undefined =>
+        typeof v === 'number' && Number.isFinite(v)
+          ? Math.max(0, Math.min(100, Math.round(v)))
+          : undefined;
+      const riskScore = clampScore(data.riskScore);
+      const confidence = clampScore(data.confidence);
+      const rawVoice =
+        data.voiceAuthenticityRisk && typeof data.voiceAuthenticityRisk === 'object'
+          ? (data.voiceAuthenticityRisk as Record<string, unknown>)
+          : null;
+      const rawScam =
+        data.scamContentRisk && typeof data.scamContentRisk === 'object'
+          ? (data.scamContentRisk as Record<string, unknown>)
+          : null;
+      const audioDualResults: AnalysisRecord['audioDualResults'] =
+        rawVoice && rawScam
+          ? {
+              voiceAuthenticityRisk: {
+                verdict:
+                  rawVoice.verdict === 'Likely Authentic' ||
+                  rawVoice.verdict === 'Potentially Manipulated' ||
+                  rawVoice.verdict === 'Inconclusive'
+                    ? rawVoice.verdict
+                    : undefined,
+                riskScore: clampScore(rawVoice.riskScore),
+                confidence: clampScore(rawVoice.confidence),
+                summary: typeof rawVoice.summary === 'string' ? rawVoice.summary.trim() : '',
+              },
+              scamContentRisk: {
+                riskLevel:
+                  rawScam.riskLevel === 'Low' ||
+                  rawScam.riskLevel === 'Medium' ||
+                  rawScam.riskLevel === 'High' ||
+                  rawScam.riskLevel === 'Critical' ||
+                  rawScam.riskLevel === 'Inconclusive'
+                    ? rawScam.riskLevel
+                    : undefined,
+                riskScore: clampScore(rawScam.riskScore),
+                confidence: clampScore(rawScam.confidence),
+                summary: typeof rawScam.summary === 'string' ? rawScam.summary.trim() : '',
+              },
+            }
+          : undefined;
+
       const record: AnalysisRecord = {
         id: createId('aud'),
         inputType: 'audio',
@@ -308,13 +443,14 @@ export function AudioForensicsView({
         inputPreview: stats
           ? `${formatTimestamp(stats.durationSec)} · ${stats.sampleRate} Hz · Peak ${stats.peakDb} dB`
           : file.name,
-        riskLevel: data.riskLevel || getRiskFromScore(riskScore),
+        riskLevel: data.riskLevel || (riskScore !== undefined ? getRiskFromScore(riskScore) : 'Inconclusive'),
         riskScore,
-        confidence: typeof data.confidence === 'number' ? Math.round(data.confidence) : undefined,
+        confidence,
         verdict: data.verdict,
         category: data.category || 'Cloned voice / audio',
-        summary: data.summary || 'Audio authenticity and spoken-content assessment completed.',
-        transcript: data.transcript || '',
+        summary: typeof data.summary === 'string' ? data.summary.trim() : '',
+        transcript: typeof data.transcript === 'string' ? data.transcript : '',
+        audioDualResults,
         syntheticVoiceIndicators: Array.isArray(data.syntheticVoiceIndicators) ? data.syntheticVoiceIndicators : [],
         forensicObservations: Array.isArray(data.forensicObservations) ? data.forensicObservations : [],
         suspiciousSegments: Array.isArray(data.suspiciousSegments) ? data.suspiciousSegments : [],
@@ -472,7 +608,7 @@ export function AudioForensicsView({
           <p className="text-[11px] text-slate-400 leading-relaxed flex items-start gap-2">
             <Info className="w-3.5 h-3.5 text-[#38BDF8] shrink-0 mt-0.5" aria-hidden="true" />
             <span>
-              Waveform, spectrogram, and enhancement filters run inside your browser. Audio sent for AI analysis is not stored on the server.
+              Voice authenticity is an AI estimate, not a trained deepfake detector. Only duration, sample rate, channel count, peak dB, RMS dB, and silence ratio are calculated in your browser. Language switching (e.g., Tamil and English) and natural pauses are treated as normal. Audio is not stored on the server.
             </span>
           </p>
         </form>
@@ -489,23 +625,66 @@ export function AudioForensicsView({
           </div>
 
           <div className="space-y-2">
-            <p className="text-xs text-slate-400">Amplitude waveform {result?.suspiciousSegments?.length ? '(vertical markers highlight flagged segments)' : ''}</p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="text-slate-300 font-medium">
+                Original waveform {result?.suspiciousSegments?.length ? '(vertical markers highlight flagged segments)' : ''}
+              </p>
+              {stats && (
+                <span className="font-mono tabular-nums text-slate-400">
+                  Peak {stats.peakDb} dB · RMS {stats.rmsDb} dB
+                </span>
+              )}
+            </div>
             {waveform.length > 0 ? (
               <canvas
                 ref={waveformCanvasRef}
                 width={640}
-                height={120}
-                className="w-full h-[120px] rounded-xl border border-slate-800 bg-[#060B14]"
+                height={100}
+                className="w-full h-[100px] rounded-xl border border-slate-800 bg-[#060B14]"
               />
             ) : (
-              <div className="h-[120px] rounded-xl border border-slate-800 bg-[#060B14] flex items-center justify-center text-xs text-slate-500">
-                Upload an audio clip to render amplitude waveform
+              <div className="h-[100px] rounded-xl border border-slate-800 bg-[#060B14] flex items-center justify-center text-xs text-slate-500">
+                Upload an audio clip to render original amplitude waveform
               </div>
             )}
           </div>
 
           <div className="space-y-2">
-            <p className="text-xs text-slate-400">Frequency spectrogram heatmap (48 time bins × 24 bands)</p>
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <p className="text-cyan-300 font-medium">
+                Enhanced waveform (OfflineAudioContext buffer — listening/export only)
+              </p>
+              {renderingEnhanced ? (
+                <span className="inline-flex items-center gap-1.5 text-cyan-300">
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  <span>Rendering…</span>
+                </span>
+              ) : enhancedResult ? (
+                <span className="font-mono tabular-nums text-cyan-200">
+                  {enhancedResult.lufs !== null ? `${enhancedResult.lufs} LUFS · ` : ''}
+                  Peak {enhancedResult.peakDb} dB · NR −{enhancedResult.noiseReductionDb} dB
+                </span>
+              ) : null}
+            </div>
+            {enhancedResult ? (
+              <canvas
+                ref={enhancedWaveformCanvasRef}
+                width={640}
+                height={100}
+                className="w-full h-[100px] rounded-xl border border-cyan-500/35 bg-[#060B14]"
+              />
+            ) : (
+              <div className="h-[100px] rounded-xl border border-slate-800 bg-[#060B14] flex items-center justify-center text-xs text-slate-500">
+                {stats ? 'Rendering enhanced audio buffer…' : 'Enhanced waveform appears after loading an audio clip'}
+              </div>
+            )}
+            {enhanceError && (
+              <p className="text-xs text-[#FCA5A5]">{enhanceError}</p>
+            )}
+          </div>
+
+          <div className="space-y-2">
+            <p className="text-xs text-slate-400">Frequency spectrogram heatmap (original audio · 48 time bins × 24 bands)</p>
             {spectrogram.length > 0 ? (
               <canvas
                 ref={spectrogramCanvasRef}
@@ -520,7 +699,7 @@ export function AudioForensicsView({
             )}
           </div>
 
-          {/* Playback comparison controls */}
+          {/* Playback comparison & export controls */}
           {stats && (
             <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-800">
               <button
@@ -537,8 +716,9 @@ export function AudioForensicsView({
               </button>
               <button
                 type="button"
+                disabled={!enhancedResult || renderingEnhanced}
                 onClick={() => playAudio('enhanced')}
-                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border cursor-pointer ${
+                className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border disabled:opacity-50 cursor-pointer ${
                   playingMode === 'enhanced'
                     ? 'bg-[#0E7490] border-[#22D3EE] text-white'
                     : 'bg-[#060B14] border-slate-700 text-[#38BDF8] hover:bg-[#101A2C]'
@@ -546,6 +726,15 @@ export function AudioForensicsView({
               >
                 {playingMode === 'enhanced' ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 <span>{playingMode === 'enhanced' ? 'Stop enhanced' : 'Play clarity-enhanced'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={!enhancedResult || renderingEnhanced}
+                onClick={handleDownloadEnhancedWav}
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-lg border border-cyan-500/40 bg-[#0A1E32] text-cyan-200 hover:bg-[#0E2B47] disabled:opacity-50 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Download enhanced WAV</span>
               </button>
             </div>
           )}
@@ -569,43 +758,101 @@ export function AudioForensicsView({
             <Sliders className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Module 6 · Client-Side Audio Clarity &amp; Source Comparison</span>
           </div>
-          <h2 className="text-lg font-semibold text-white">Real-time speech filter &amp; integrity check</h2>
+          <h2 className="text-lg font-semibold text-white">OfflineAudioContext clarity filter &amp; integrity check</h2>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="space-y-4">
-            <div className="space-y-1.5">
-              <div className="flex justify-between text-xs">
-                <span className="text-slate-300">Low-frequency rumble cut (high-pass)</span>
-                <span className="font-mono tabular-nums text-[#38BDF8]">{highpassHz} Hz</span>
-              </div>
-              <input
-                type="range"
-                min={40}
-                max={260}
-                value={highpassHz}
-                onChange={(e) => setHighpassHz(Number(e.target.value))}
-                className="w-full accent-[#3B82F6]"
-              />
-            </div>
+            {(() => {
+              const strengthSteps: ClarityStrength[] = ['low', 'medium', 'high'];
+              const stepIdx = strengthSteps.indexOf(clarityStrength);
+              const preset = CLARITY_PRESETS[clarityStrength];
+              return (
+                <div className="space-y-3">
+                  <div className="space-y-2">
+                    <div className="flex justify-between text-xs">
+                      <span className="text-slate-300 font-medium">Clarity enhancement strength</span>
+                      <span className="font-mono tabular-nums text-[#38BDF8] font-semibold">
+                        {preset.label}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={2}
+                      step={1}
+                      aria-label="Clarity enhancement strength"
+                      value={stepIdx === -1 ? 1 : stepIdx}
+                      onChange={(e) => {
+                        const next = strengthSteps[Number(e.target.value)] ?? 'medium';
+                        setClarityStrength(next);
+                      }}
+                      className="w-full accent-[#22D3EE]"
+                    />
+                    <div className="flex justify-between text-[11px] text-slate-400">
+                      <button
+                        type="button"
+                        onClick={() => setClarityStrength('low')}
+                        className={`cursor-pointer ${clarityStrength === 'low' ? 'text-cyan-300 font-semibold' : ''}`}
+                      >
+                        Low
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClarityStrength('medium')}
+                        className={`cursor-pointer ${clarityStrength === 'medium' ? 'text-cyan-300 font-semibold' : ''}`}
+                      >
+                        Medium
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClarityStrength('high')}
+                        className={`cursor-pointer ${clarityStrength === 'high' ? 'text-cyan-300 font-semibold' : ''}`}
+                      >
+                        High
+                      </button>
+                    </div>
+                  </div>
 
-            <div className="space-y-1.5">
-              <div className="flex justify-between text-xs">
-                <span className="text-slate-300">Speech presence boost (2.8 kHz peaking)</span>
-                <span className="font-mono tabular-nums text-[#38BDF8]">+{clarityBoostDb} dB</span>
-              </div>
+                  <div className="grid grid-cols-2 gap-2 rounded-xl bg-[#060B14] border border-slate-800 p-3 text-[11px]">
+                    <div>
+                      <span className="text-slate-400 block">High-pass filter</span>
+                      <span className="font-mono tabular-nums text-slate-100">{preset.highpassHz} Hz</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Spectral noise reduction</span>
+                      <span className="font-mono tabular-nums text-slate-100">~{preset.noiseReductionDb} dB</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Voice presence boost</span>
+                      <span className="font-mono tabular-nums text-slate-100">+{preset.presenceBoostDb} dB @ 3 kHz</span>
+                    </div>
+                    <div>
+                      <span className="text-slate-400 block">Light compression</span>
+                      <span className="font-mono tabular-nums text-slate-100">Ratio {preset.compressionRatio}:1</span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer pt-1">
               <input
-                type="range"
-                min={0}
-                max={12}
-                value={clarityBoostDb}
-                onChange={(e) => setClarityBoostDb(Number(e.target.value))}
-                className="w-full accent-[#3B82F6]"
+                type="checkbox"
+                checked={normalizeVolume}
+                onChange={(e) => setNormalizeVolume(e.target.checked)}
+                className="mt-0.5 accent-[#22D3EE]"
               />
-            </div>
+              <span>
+                <strong className="font-semibold text-white">Normalize loudness (~−16 LUFS, peak below −1.5 dB)</strong>
+                <span className="block text-slate-400 mt-0.5">
+                  Balances overall speech loudness while keeping peaks strictly below −1.5 dBFS. Full high-frequency detail is preserved (no 7.5 kHz low-pass).
+                </span>
+              </span>
+            </label>
 
             <p className="text-xs text-slate-400 leading-relaxed">
-              <strong className="text-slate-200">Honesty disclosure:</strong> Filtering applies high-pass rumble removal, vocal clarity EQ, low-pass hiss attenuation, and dynamics compression in your browser. It cannot recover or recreate a real speaker&apos;s unaltered voice.
+              <strong className="text-slate-200">Honesty disclosure:</strong> Processing runs locally with <code className="text-cyan-300">OfflineAudioContext</code> and spectral noise subtraction learned from the clip&apos;s quietest frames. The original file remains unchanged and is always what gets sent for authenticity analysis. Enhancement cannot recover or recreate a real speaker&apos;s unaltered voice.
             </p>
           </div>
 

@@ -4,11 +4,165 @@ export interface SampledVideoFrame {
   dataUrl: string;
 }
 
+export const MAX_MEDIA_BYTES = 45 * 1024 * 1024;
+
+const ALLOWED_IMAGE_MIME = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_VIDEO_MIME = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+const ALLOWED_IMAGE_EXT = /\.(jpe?g|png|webp)$/i;
+const ALLOWED_VIDEO_EXT = /\.(mp4|mov|webm)$/i;
+
+export type ValidatedMediaKind = 'image' | 'video';
+
+export function formatFileSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function validateMediaFile(
+  file: File
+): { ok: true; kind: ValidatedMediaKind } | { ok: false; error: string } {
+  if (file.size === 0) {
+    return {
+      ok: false,
+      error: `"${file.name}" is empty (0 bytes) or damaged. Please choose a valid image or video file.`,
+    };
+  }
+
+  const mime = (file.type || '').toLowerCase();
+  const isImage = ALLOWED_IMAGE_MIME.has(mime) || (!mime && ALLOWED_IMAGE_EXT.test(file.name)) || (mime.startsWith('image/') && ALLOWED_IMAGE_EXT.test(file.name) && ALLOWED_IMAGE_MIME.has(mime));
+  const isVideo = ALLOWED_VIDEO_MIME.has(mime) || (!mime && ALLOWED_VIDEO_EXT.test(file.name));
+
+  // Explicitly reject disallowed types even if extension looks similar (e.g. gif/svg/avi/mkv)
+  const validByMime = ALLOWED_IMAGE_MIME.has(mime) || ALLOWED_VIDEO_MIME.has(mime);
+  const validByExtOnly = !mime && (ALLOWED_IMAGE_EXT.test(file.name) || ALLOWED_VIDEO_EXT.test(file.name));
+
+  if (!validByMime && !validByExtOnly) {
+    return {
+      ok: false,
+      error: `Unsupported file type ("${file.name}"). Accepted formats: JPG, PNG, WEBP, MP4, MOV, and WEBM.`,
+    };
+  }
+
+  // Catch mismatched extension vs MIME (e.g., GIF renamed or wrong format)
+  if (mime && !validByMime) {
+    return {
+      ok: false,
+      error: `Unsupported file type (${mime}). Accepted formats: JPG, PNG, WEBP, MP4, MOV, and WEBM.`,
+    };
+  }
+
+  if (file.size > MAX_MEDIA_BYTES) {
+    return {
+      ok: false,
+      error: `"${file.name}" is ${formatFileSize(file.size)}, which exceeds the 45 MB limit. Please upload a smaller file.`,
+    };
+  }
+
+  const kind: ValidatedMediaKind = isImage || ALLOWED_IMAGE_MIME.has(mime) ? 'image' : isVideo || ALLOWED_VIDEO_MIME.has(mime) ? 'video' : 'video';
+  return { ok: true, kind };
+}
+
+export async function decodeImageForInspection(file: File): Promise<{
+  frame: SampledVideoFrame;
+  width: number;
+  height: number;
+}> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      const timer = window.setTimeout(() => {
+        reject(new Error(`Timed out while reading "${file.name}". The image may be damaged.`));
+      }, 8000);
+      el.onload = () => {
+        window.clearTimeout(timer);
+        resolve(el);
+      };
+      el.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error(`"${file.name}" appears to be damaged or unreadable as an image.`));
+      };
+      el.src = objectUrl;
+    });
+
+    const width = img.naturalWidth;
+    const height = img.naturalHeight;
+    if (!width || !height) {
+      throw new Error(`"${file.name}" contains no readable image dimensions and may be damaged.`);
+    }
+
+    const maxEdge = 1280;
+    const scale = Math.min(1, maxEdge / Math.max(width, height));
+    const targetW = Math.max(1, Math.round(width * scale));
+    const targetH = Math.max(1, Math.round(height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('Canvas context unavailable to inspect this image.');
+    ctx.drawImage(img, 0, 0, targetW, targetH);
+
+    const outMime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+    const dataUrl = outMime === 'image/png' ? canvas.toDataURL('image/png') : canvas.toDataURL('image/jpeg', 0.88);
+
+    return {
+      frame: {
+        timestampSec: 0,
+        mimeType: outMime,
+        dataUrl,
+      },
+      width,
+      height,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export const MAX_VIDEO_FRAMES = 12;
+export const MAX_FACE_CROPS = 6;
+
+export type FaceDetectionStatus = 'detected' | 'none_detected' | 'unsupported';
+
+interface BrowserDetectedFace {
+  boundingBox: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  };
+}
+
+interface BrowserFaceDetector {
+  detect(source: CanvasImageSource): Promise<BrowserDetectedFace[]>;
+}
+
+type FaceDetectorCtor = new (options?: {
+  fastMode?: boolean;
+  maxDetectedFaces?: number;
+}) => BrowserFaceDetector;
+
+function pickEvenlySpaced<T>(items: T[], maxCount: number): T[] {
+  if (items.length <= maxCount) return items;
+  if (maxCount <= 1) return [items[Math.floor(items.length / 2)]];
+  const out: T[] = [];
+  for (let i = 0; i < maxCount; i++) {
+    const idx = Math.round((i / (maxCount - 1)) * (items.length - 1));
+    out.push(items[idx]);
+  }
+  return out;
+}
+
 export async function extractVideoKeyframes(
   file: File,
-  maxFrames = 6
+  maxFrames = MAX_VIDEO_FRAMES
 ): Promise<{
   frames: SampledVideoFrame[];
+  faceCrops: SampledVideoFrame[];
+  faceDetectionStatus: FaceDetectionStatus;
   durationSec: number;
   width: number;
   height: number;
@@ -22,14 +176,32 @@ export async function extractVideoKeyframes(
 
   try {
     await new Promise<void>((resolve, reject) => {
-      video.onloadedmetadata = () => resolve();
-      video.onerror = () => reject(new Error('Could not decode this video format in your browser.'));
+      const timer = window.setTimeout(() => {
+        reject(new Error(`Timed out reading "${file.name}". The video may be damaged or use an unsupported codec.`));
+      }, 8000);
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve();
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        reject(new Error(`Could not decode "${file.name}". The file may be damaged or use an unsupported codec.`));
+      };
     });
 
-    const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1;
-    const width = video.videoWidth || 640;
-    const height = video.videoHeight || 360;
-    const targetW = Math.min(640, width);
+    const width = video.videoWidth;
+    const height = video.videoHeight;
+    if (!width || !height) {
+      throw new Error(`"${file.name}" has no readable video track (may be audio-only or damaged).`);
+    }
+
+    const durationSec = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
+    if (durationSec <= 0) {
+      throw new Error(`"${file.name}" has an invalid duration and appears to be damaged.`);
+    }
+
+    // Keep 12 frames compact (max 480 px wide) so total base64 stays well within server JSON and API limits
+    const targetW = Math.min(480, width);
     const targetH = Math.max(1, Math.round((height / width) * targetW));
 
     const canvas = document.createElement('canvas');
@@ -38,8 +210,24 @@ export async function extractVideoKeyframes(
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas context unavailable for frame extraction.');
 
+    // Real face detection via browser FaceDetector API when available (never fake crops)
+    const DetectorCtor = (window as unknown as { FaceDetector?: FaceDetectorCtor }).FaceDetector;
+    let faceDetector: BrowserFaceDetector | null = null;
+    if (typeof DetectorCtor === 'function') {
+      try {
+        faceDetector = new DetectorCtor({ fastMode: true, maxDetectedFaces: 1 });
+      } catch {
+        faceDetector = null;
+      }
+    }
+
+    // Dedicated canvas for close-up face crops (max 256px edge, padded to capture edges/eyes/teeth/lighting)
+    const cropCanvas = document.createElement('canvas');
+    const cropCtx = cropCanvas.getContext('2d');
+
     const frames: SampledVideoFrame[] = [];
-    const count = Math.max(1, Math.min(maxFrames, durationSec < 2 ? 2 : maxFrames));
+    const candidateFaceCrops: SampledVideoFrame[] = [];
+    const count = durationSec < 0.8 ? Math.max(2, Math.min(maxFrames, 6)) : Math.max(1, maxFrames);
 
     for (let i = 0; i < count; i++) {
       const ratio = count === 1 ? 0.5 : i / (count - 1);
@@ -57,16 +245,67 @@ export async function extractVideoKeyframes(
           resolve();
         }
       });
+
       ctx.drawImage(video, 0, 0, targetW, targetH);
       frames.push({
         timestampSec: t,
         mimeType: 'image/jpeg',
-        dataUrl: canvas.toDataURL('image/jpeg', 0.78),
+        dataUrl: canvas.toDataURL('image/jpeg', 0.7),
       });
+
+      if (faceDetector && cropCtx) {
+        try {
+          const faces = await faceDetector.detect(canvas);
+          const best = faces
+            .filter((f) => f.boundingBox.width >= 28 && f.boundingBox.height >= 28)
+            .sort((a, b) => b.boundingBox.width * b.boundingBox.height - a.boundingBox.width * a.boundingBox.height)[0];
+
+          if (best) {
+            const box = best.boundingBox;
+            const padX = box.width * 0.28;
+            const padY = box.height * 0.28;
+            const sx = Math.max(0, Math.floor(box.x - padX));
+            const sy = Math.max(0, Math.floor(box.y - padY));
+            const sw = Math.min(targetW - sx, Math.ceil(box.width + padX * 2));
+            const sh = Math.min(targetH - sy, Math.ceil(box.height + padY * 2));
+            if (sw > 24 && sh > 24) {
+              const cropScale = Math.min(1, 256 / Math.max(sw, sh));
+              const cw = Math.max(1, Math.round(sw * cropScale));
+              const ch = Math.max(1, Math.round(sh * cropScale));
+              cropCanvas.width = cw;
+              cropCanvas.height = ch;
+              cropCtx.drawImage(canvas, sx, sy, sw, sh, 0, 0, cw, ch);
+              candidateFaceCrops.push({
+                timestampSec: t,
+                mimeType: 'image/jpeg',
+                dataUrl: cropCanvas.toDataURL('image/jpeg', 0.78),
+              });
+            }
+          }
+        } catch {
+          // Detector unavailable at runtime for this frame; skip cleanly without faking a crop
+        }
+      }
     }
 
-    return { frames, durationSec, width, height };
+    const faceCrops = pickEvenlySpaced(candidateFaceCrops, MAX_FACE_CROPS);
+    const faceDetectionStatus: FaceDetectionStatus = !faceDetector
+      ? 'unsupported'
+      : faceCrops.length > 0
+      ? 'detected'
+      : 'none_detected';
+
+    return {
+      frames,
+      faceCrops,
+      faceDetectionStatus,
+      durationSec,
+      width,
+      height,
+    };
   } finally {
+    video.removeAttribute('src');
+    video.load();
     URL.revokeObjectURL(objectUrl);
   }
 }

@@ -471,7 +471,11 @@ export function DashboardView({
                         <div className="flex flex-wrap items-center gap-2 text-xs">
                           <span className={`font-semibold ${meta.textClass}`}>{meta.label}</span>
                           <span className="text-slate-600">·</span>
-                          <span className="font-mono tabular-nums text-slate-300">{rec.riskScore}/100</span>
+                          <span className="font-mono tabular-nums text-slate-300">
+                            {typeof rec.riskScore === 'number' && Number.isFinite(rec.riskScore)
+                              ? `${Math.round(rec.riskScore)}/100`
+                              : 'Not available'}
+                          </span>
                           {typeof rec.confidence === 'number' && (
                             <>
                               <span className="text-slate-600">·</span>
