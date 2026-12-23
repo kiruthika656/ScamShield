@@ -1,0 +1,6 @@
+{
+  "name": "CyberGuard AI",
+  "description": "Advanced AI-powered cybersecurity, scam detection, deepfake video & audio forensics, QR safety, and community threat intelligence platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
